@@ -27,60 +27,74 @@ const aspectRatioSchema = z
   .regex(/^\d+:\d+$/, "aspectRatio 必须是类似 1:1、16:9、9:16 的比例字符串");
 
 async function main(): Promise<void> {
-  const loadedCredentialSource = await loadCredentialSource({
-    credentialPath: process.env.ANTIBANANA_CREDENTIALS_PATH,
-    credentialPathSource: "env.ANTIBANANA_CREDENTIALS_PATH",
-  });
-  const credentialManager = CredentialManager.fromLoadedSource(
-    loadedCredentialSource,
-  );
-  console.error(`[${SERVER_NAME}] v${SERVER_VERSION}`);
-  console.error(
-    `[${SERVER_NAME}] 使用凭证: ${credentialManager.credentialPath} (${credentialManager.credentialPathSource})`,
-  );
+  let credentialManager: CredentialManager | null = null;
+  let transport: AntigravityTransport | null = null;
+  let projectIdResolver: ProjectIdResolver | null = null;
+  let client: AntigravityClient | null = null;
+  let credentialError: string | null = null;
 
-  const transport = new AntigravityTransport({
-    credentialManager,
-    baseUrl: process.env.ANTIBANANA_BASE_URL,
-    userAgent: process.env.ANTIBANANA_USER_AGENT,
-    timeoutMs: parseTimeout(process.env.ANTIBANANA_TIMEOUT_MS),
-    proxyUrl:
-      process.env.ANTIBANANA_PROXY_URL ??
-      process.env.HTTPS_PROXY ??
-      process.env.HTTP_PROXY,
-    maxRetries: parseNonNegativeInteger(
-      process.env.ANTIBANANA_MAX_RETRIES,
-      "ANTIBANANA_MAX_RETRIES",
-    ),
-  });
-  const projectIdResolver = new ProjectIdResolver({
-    postJson: transport.postJson.bind(transport),
-    initialProjectId:
-      process.env.ANTIBANANA_PROJECT_ID ?? loadedCredentialSource.projectId,
-    initialProjectIdSource: process.env.ANTIBANANA_PROJECT_ID
-      ? "env.ANTIBANANA_PROJECT_ID"
-      : loadedCredentialSource.projectIdSource,
-  });
+  try {
+    const loadedCredentialSource = await loadCredentialSource({
+      credentialPath: process.env.ANTIBANANA_CREDENTIALS_PATH,
+      credentialPathSource: "env.ANTIBANANA_CREDENTIALS_PATH",
+    });
+    credentialManager = CredentialManager.fromLoadedSource(
+      loadedCredentialSource,
+    );
+    console.error(`[${SERVER_NAME}] v${SERVER_VERSION}`);
+    console.error(
+      `[${SERVER_NAME}] 使用凭证: ${credentialManager.credentialPath} (${credentialManager.credentialPathSource})`,
+    );
 
-  const initialProjectIdSource = projectIdResolver.getProjectIdSource();
-  if (initialProjectIdSource) {
-    console.error(
-      `[${SERVER_NAME}] 使用 project_id: ${await projectIdResolver.getProjectId()} (${initialProjectIdSource})`,
-    );
-  } else {
-    console.error(
-      `[${SERVER_NAME}] project_id 将在首次 generate_image 时通过 loadCodeAssist 自动获取`,
-    );
+    transport = new AntigravityTransport({
+      credentialManager,
+      baseUrl: process.env.ANTIBANANA_BASE_URL,
+      userAgent: process.env.ANTIBANANA_USER_AGENT,
+      timeoutMs: parseTimeout(process.env.ANTIBANANA_TIMEOUT_MS),
+      proxyUrl:
+        process.env.ANTIBANANA_PROXY_URL ??
+        process.env.HTTPS_PROXY ??
+        process.env.HTTP_PROXY,
+      maxRetries: parseNonNegativeInteger(
+        process.env.ANTIBANANA_MAX_RETRIES,
+        "ANTIBANANA_MAX_RETRIES",
+      ),
+    });
+    projectIdResolver = new ProjectIdResolver({
+      postJson: transport.postJson.bind(transport),
+      initialProjectId:
+        process.env.ANTIBANANA_PROJECT_ID ?? loadedCredentialSource.projectId,
+      initialProjectIdSource: process.env.ANTIBANANA_PROJECT_ID
+        ? "env.ANTIBANANA_PROJECT_ID"
+        : loadedCredentialSource.projectIdSource,
+    });
+
+    const initialProjectIdSource = projectIdResolver.getProjectIdSource();
+    if (initialProjectIdSource) {
+      console.error(
+        `[${SERVER_NAME}] 使用 project_id: ${await projectIdResolver.getProjectId()} (${initialProjectIdSource})`,
+      );
+    } else {
+      console.error(
+        `[${SERVER_NAME}] project_id 将在首次 generate_image 时通过 loadCodeAssist 自动获取`,
+      );
+    }
+
+    client = new AntigravityClient({
+      transport,
+      projectIdResolver,
+      modelsCacheTtlMs: parseNonNegativeInteger(
+        process.env.ANTIBANANA_MODEL_CACHE_TTL_MS,
+        "ANTIBANANA_MODEL_CACHE_TTL_MS",
+      ),
+    });
+  } catch (error) {
+    credentialError = error instanceof Error ? error.message : String(error);
+    console.error(`[${SERVER_NAME}] v${SERVER_VERSION}`);
+    console.error(`[${SERVER_NAME}] 凭证初始化失败: ${credentialError}`);
+    console.error(`[${SERVER_NAME}] 服务器将以测试模式运行,工具调用将返回错误信息`);
   }
 
-  const client = new AntigravityClient({
-    transport,
-    projectIdResolver,
-    modelsCacheTtlMs: parseNonNegativeInteger(
-      process.env.ANTIBANANA_MODEL_CACHE_TTL_MS,
-      "ANTIBANANA_MODEL_CACHE_TTL_MS",
-    ),
-  });
   const imageFilterMode = parseImageFilterMode(
     process.env.ANTIBANANA_IMAGE_FILTER,
   );
@@ -111,6 +125,9 @@ async function main(): Promise<void> {
       },
     },
     async () => {
+      if (!client || credentialError) {
+        throw new Error(credentialError || "客户端未初始化");
+      }
       const modelsResponse = await client.fetchAvailableModels();
       const imageModels = modelsResponse.imageGenerationModelIds.map((id) => {
         const model = modelsResponse.models[id];
@@ -158,6 +175,9 @@ async function main(): Promise<void> {
       },
     },
     async ({ model }) => {
+      if (!client || credentialError) {
+        throw new Error(credentialError || "客户端未初始化");
+      }
       const modelId = model ?? DEFAULT_IMAGE_MODEL;
       const modelsResponse = await client.fetchAvailableModels();
       const matchedModel = modelsResponse.models[modelId];
@@ -242,6 +262,9 @@ async function main(): Promise<void> {
       },
     },
     async ({ prompt, model, aspectRatio, imageSize, outputPath }) => {
+      if (!client || credentialError) {
+        throw new Error(credentialError || "客户端未初始化");
+      }
       const modelId = model ?? DEFAULT_IMAGE_MODEL;
       const result = await client.generateImage({
         prompt,
